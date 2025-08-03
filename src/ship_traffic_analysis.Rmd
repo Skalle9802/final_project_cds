@@ -1,0 +1,308 @@
+---
+title: "ship_traffic_analysis"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(data.table)  # For fread
+library(dplyr)
+library(sf)
+library(rnaturalearth)
+library(rnaturalearthdata)
+
+```
+
+This coding block is setting up folder paths and creates the function which stitches all the sequential .rds files together from the preprocessing script:
+
+```{r}
+# Define top folder
+top_folder <- "../data/processed_files/after"
+
+# Lat and Lon coordinates for data subset
+lat_min <- 54.75
+lat_max <- 55.75
+lon_min <- 14.00
+lon_max <- 17.00
+
+# Setting up bounding box for future plots
+bbox_coords <- st_bbox(c(xmin = 14,
+                         xmax = 17,
+                         ymin = 54.75,
+                         ymax = 55.75),
+                       crs = st_crs(4326))
+
+bbox_poly <- st_as_sfc(bbox_coords)
+bbox_sf   <- st_sf(geometry = bbox_poly)
+  # Wrap in sf object
+
+# Read header from *a* sample CSV, since all files are formatted the same
+header <- names(readRDS("../data/processed_files/aisdk_2022-09-26/part_1.rds"))
+
+# Function to load and preprocess a single RDS file
+load_and_prep <- function(file_path) {
+  dt <- readRDS(file_path)
+  
+  cat("Processing:",
+      basename(file_path),
+      "\n")
+  
+  if (length(names(dt)) == length(header)) {
+    setnames(dt,
+             header)
+  } else {
+    warning(paste("Header mismatch in",
+                  basename(file_path)))
+    return(NULL)
+  }
+  
+  dt %>%
+    as_tibble() %>%
+    mutate(
+      timestamp = dmy_hms(`# Timestamp`),
+      hour = floor_date(timestamp,
+                        unit = "hour")
+    ) %>%
+    select(hour,
+           MMSI,
+           `Ship type`,
+           Latitude,
+           Longitude)
+}
+```
+
+The following blocks will set up the analysis, based on which top
+folder is designated:
+
+```{r}
+
+# List all RDS files with subfolder paths
+rds_files <- list.files(path = top_folder,
+                        pattern = "\\.rds$",
+                        full.names = TRUE,
+                        recursive = TRUE)
+
+# Extract subfolder names
+file_info <- tibble(
+  file_path = rds_files,
+  folder = dirname(file_path) %>% basename()
+)
+
+# Load and clean data
+all_data <- map_dfr(rds_files,
+                    load_and_prep)
+
+subset_data <- all_data %>% 
+    filter(Longitude > lon_min,
+           Longitude < lon_max,
+           Latitude > lat_min,
+           Latitude < lat_max)
+
+unique_subset <- subset_data %>%
+    filter(`Ship type` != "Undefined", !is.na(MMSI)) %>%
+    filter(`Ship type` %in% c("Cargo",
+                              "Fishing",
+                              "Law enforcement",
+                              "Military",
+                              "Passenger",
+                              "Pleasure",
+                              "Sailing",
+                              "Tanker")) %>% 
+    distinct(hour,
+             MMSI,
+             `Ship type`,
+             Latitude,
+             Longitude)
+```
+
+This coding block creates a line plot for the whole designated top-folder. This
+line plot will show many of a given type of ship are in the area during the
+whole period, as well as a mean number for each type of ship
+
+```{r}
+# Count unique mobiles per hour per type
+hourly_counts <- unique_subset %>%
+  group_by(hour, `Ship type`) %>%
+  summarise(n = n_distinct(MMSI),
+            .groups = "drop")
+
+# Create full grid for complete time-series plotting
+all_hours <- seq(min(hourly_counts$hour),
+                 max(hourly_counts$hour),
+                 by = "hour")
+all_types <- unique(hourly_counts$`Ship type`)
+
+full_grid <- expand_grid(hour = all_hours,
+                         `Ship type` = all_types)
+
+# Fill missing combinations with zero
+complete_counts <- full_grid %>%
+  left_join(hourly_counts,
+            by = c("hour", "Ship type")) %>%
+  mutate(n = replace_na(n, 0))
+
+mean_lines <- complete_counts %>%
+  group_by(`Ship type`) %>%
+  summarise(mean_n = mean(n),
+            .groups = "drop")
+
+# Plot and save
+
+ship_type_plot <- ggplot(complete_counts,
+                         aes(x = hour,
+                             y = n,
+                             color = `Ship type`)) +
+  geom_smooth(method = "loess",
+              span = 0.3,
+              se = FALSE,
+              linewidth = 1.2) +
+  geom_hline(data = mean_lines,
+             aes(yintercept = mean_n,
+                 color = `Ship type`),
+             linetype = "dashed",
+             linewidth = 0.8) +
+  geom_text(data = mean_lines,
+            aes(x = min(complete_counts$hour),
+                y = mean_n,
+                label = round(mean_n, 1),
+                color = `Ship type`),
+            hjust = -0.1,
+            vjust = -0.5,
+            size = 3,
+            show.legend = FALSE)
+  labs(title = "Mobile Type Traffic Volume by Hour (Smoothed)",
+    x = "Hour",
+    y = "Number of Records",
+    color = "Type of mobile") +
+  theme_minimal()
+  ggsave(  
+    filename = paste0("../output/types_of_ships_",
+                      basename(top_folder), "_plot.png"),
+    plot = ship_type_plot)
+```
+
+This code block creates creates sf objects and designates the crs to 4326, as
+this is the most accurate crs to use when working with lat/lon data and works
+great with the rnaturalearth package. It also creates a sabotage_sf object,
+with the coordinates of the bursts, for future plotting. Finally it creates a
+linestring plot, which shows the exact movements of ships in the area.
+
+```{r}
+sabotage_lat <- c(54.88,
+                  55.53,
+                  55.55,
+                  55.54)
+sabotage_lon <- c(15.41,
+                  15.70,
+                  15.79,
+                  15.78)
+sabotage_sf <- st_as_sf(data.frame(sabotage_lon,
+                                   sabotage_lat),
+                        coords = c("sabotage_lon", 
+                                   "sabotage_lat"),
+                        crs = 4326)
+
+
+coast <- ne_countries(scale = "medium",
+                      returnclass = "sf") %>% 
+  st_transform(4326)
+
+subset_sf <- unique_subset %>% 
+  st_as_sf(coords = c("Longitude", 
+                      "Latitude"),
+           crs = 4326)
+
+
+ordered_sf <- subset_sf %>% 
+  arrange(MMSI, hour)
+
+ship_lines <- ordered_sf %>% 
+  group_by(MMSI) %>% 
+  summarise(
+    `Ship type` = first(`Ship type`),
+    do_union = FALSE) %>% 
+  st_cast("LINESTRING")
+
+linestring_plot <- ggplot() +
+  geom_sf(data = coast,
+          fill = "gray90", 
+          color = "white") +
+  geom_sf(data = ship_lines,
+          aes(color = `Ship type`),
+          size = 0.5,
+          alpha = 0.3) +
+  geom_sf(data = sabotage_sf,
+          color = "red",
+          size = 1.5,
+          alpha = 0.6) +
+  geom_sf(data = bbox_sf,
+          color = "red",
+          fill = NA,
+          size = 2,
+          linetype = "dashed") +
+  coord_sf(xlim = c(13.5, 18),
+           ylim = c(54.5, 56.5)) +
+  theme_minimal()
+  ggsave(  
+    filename = paste0("../output/linestring_plot_", basename(top_folder), ".png"),
+    plot = linestring_plot)
+```
+
+This code block will generate an individual heatmap for each of the 8 ship
+types that were chosen. The heatmap counts every single ping from the data,
+as this gives the most accurate and legible movement patterns in the area.
+
+```{r}
+# 1. Coastline base map
+coast <- ne_countries(scale = "medium", 
+                      returnclass = "sf") %>%
+  st_transform(4326)
+
+# 2. Make sure your point data has coordinates extracted
+subset_sf <- subset_sf %>%
+  mutate(
+    lon = st_coordinates(.)[, 1],
+    lat = st_coordinates(.)[, 2]
+  )
+
+subset_distinct <- subset_sf %>%
+  group_by(MMSI, hour) %>%
+  slice(1) %>%  # Keep the first observation for each ship per hour
+  ungroup()
+
+# 3. Check that the 'hour' column exists and is a factor
+subset_sf$hour <- as.factor(subset_sf$hour)
+
+# 4. Plot with geom_density_2d_filled
+heatmap_plot <- ggplot() +
+  geom_sf(data = coast,
+          fill = "gray90",
+          color = "white") +
+  geom_bin2d(
+    data = subset_sf,
+    aes(x = lon,
+        y = lat),
+    bins = 100
+  ) +
+    geom_sf(data = sabotage_sf,
+            color = "red",
+            size = 1.5,
+            alpha = 0.3) +
+    geom_sf(data = bbox_sf,
+          color = "red",
+          fill = NA,
+          size = 1,
+          linetype = "dashed") +
+  facet_wrap(~`Ship type`) +
+  scale_fill_viridis_c(option = "inferno",
+                       trans = "log",
+                       name = "density") +
+  coord_sf(xlim = c(13.5, 20),
+           ylim = c(54.5, 56.5)) +
+  theme_minimal()
+  ggsave(  
+    filename = paste0("../output/heatmap_plot_", basename(top_folder), ".png"),
+    plot = heatmap_plot)
+
+```

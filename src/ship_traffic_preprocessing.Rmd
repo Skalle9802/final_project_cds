@@ -1,0 +1,91 @@
+---
+title: "ship_traffic_preprocessing"
+output: html_document
+---
+
+This is a preprocessing script, which segments and, in its way, compresses each
+.csv file by splitting it into several .rds files, which makes them lighter to
+work with. 
+
+```{r}
+library(data.table)
+
+dates <- c("2022-09-10",
+           "2022-09-11",
+           "2022-09-12", 
+           "2022-09-13",
+           "2022-09-14",
+           "2022-09-15",
+           "2022-09-16",
+           "2022-09-17",
+           "2022-09-18",
+           "2022-09-19",
+           "2022-09-20",
+           "2022-09-26",
+           "2022-10-01",
+           "2022-10-02", 
+           "2022-10-03",
+           "2022-10-04",
+           "2022-10-05",
+           "2022-10-06",
+           "2022-10-07", 
+           "2022-10-08",
+           "2022-10-09",
+           "2022-10-10")
+
+chunk_size <- 3e6  # rows per chunk
+
+for (day in dates) {
+  file_path <- paste0("../data/raw_files/aisdk-", day, ".csv")
+
+  # Determine subfolder based on date
+  if (day == "2022-09-26") {
+    subfolder <- "../processed_files"
+  } else if (startsWith(day, "2022-09")) {
+    subfolder <- "../processed_files/before"
+  } else if (startsWith(day, "2022-10")) {
+    subfolder <- "../processed_files/after"
+  } else {
+    subfolder <- "../processed_files"  # default fallback
+  }
+
+  save_folder <- file.path("data", subfolder, paste0("aisdk_", day))
+
+  if (!dir.exists(save_folder)) {
+    dir.create(save_folder,
+               recursive = TRUE)
+  }
+  
+  total_lines <- length(count.fields(file_path))
+  total_rows <- total_lines - 1  # subtract header
+  
+  start_row <- 1
+  repeat {
+    if (start_row > total_rows) break
+    
+    dt <- tryCatch({
+      fread(
+        file_path,
+        skip = start_row - 1,
+        nrows = chunk_size,
+        header = (start_row == 1)
+      )
+    }, error = function(e) {
+      message("Error reading ", file_path, " at row ", start_row, ": ", e$message)
+      return(NULL)
+    })
+    
+    if (is.null(dt) || nrow(dt) == 0) break  # no more rows or error
+    
+    save_file <- file.path(save_folder, paste0("part_", start_row, ".rds"))
+    saveRDS(dt, save_file)
+    
+    cat("Day:", day, "- saved rows", start_row, "to", (start_row + nrow(dt) - 1), "\n")
+    
+    rows_read <- nrow(dt)
+    start_row <- start_row + rows_read
+  }
+}
+```
+
+
